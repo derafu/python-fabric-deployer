@@ -26,5 +26,5 @@ jobs:
       - name: Display Python version
         run: python --version
 
-      - name: Lint and type checking (ruff, mypy, pyright)
+      - name: Lint, type checking and tests (ruff, mypy, pyright, pytest)
         run: make check PYTHON=python
