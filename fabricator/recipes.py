@@ -1,4 +1,3 @@
-# ruff: noqa: C901
 """
 Module for deployment recipes.
 
@@ -16,7 +15,10 @@ from datetime import UTC, datetime
 
 from fabric2 import Connection
 from invoke.context import Context
+from invoke.exceptions import UnexpectedExit
+from invoke.runners import Result
 
+from fabricator.config import REQUIREMENTS_TXT, SiteConfig
 from fabricator.exceptions.deployer_exceptions import DeployerException
 from fabricator.logger import get_logger
 from fabricator.runners import DockerRunner
@@ -29,8 +31,8 @@ def _run_sh(
         c: Connection | DockerRunner | Context,
         script: str,
         *args: str,
-        **kwargs
-    ):
+        **kwargs: object
+    ) -> Result | None:
     """
     Run a shell script on the target, passing values as positional args.
 
@@ -118,7 +120,7 @@ def _resolve_remote_path(
 
 def validate_paths(
         c: Connection | DockerRunner | Context,
-        config: dict
+        config: SiteConfig
     ) -> None:
     """
     Ensure the deploy and backup paths live inside the sites root.
@@ -133,7 +135,7 @@ def validate_paths(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
 
     :raises DeployerException: If a path is outside the sites root.
     """
@@ -145,8 +147,11 @@ def validate_paths(
     real_root = _resolve_remote_path(c, root)
     prefix = real_root.rstrip("/") + "/"
 
-    for key in ("deploy_path", "backup_path"):
-        value = config.get(key)
+    paths = (
+        ("deploy_path", config["deploy_path"]),
+        ("backup_path", config.get("backup_path")),
+    )
+    for key, value in paths:
         if not value:
             continue
         real_path = _resolve_remote_path(c, _normalize_path(value, key))
@@ -159,7 +164,10 @@ def validate_paths(
             raise DeployerException(msg)
 
 
-def check_remote(c: Connection | DockerRunner | Context, config: dict) -> None:
+def check_remote(
+        _c: Connection | DockerRunner | Context,
+        config: SiteConfig
+    ) -> None:
     """
     Validate the configuration and runner for a deployment site.
 
@@ -167,11 +175,12 @@ def check_remote(c: Connection | DockerRunner | Context, config: dict) -> None:
     exist in the configuration. Raises an exception if required fields
     are missing or misconfigured.
 
-    :param c: Fabric runner or connection object.
-    :type c: Union[Connection, DockerRunner, Context]
+    :param _c: Fabric runner or connection object (unused: the check
+        only reads the configuration).
+    :type _c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
 
     :raises DeployerException: If configuration is invalid.
     """
@@ -184,7 +193,11 @@ def check_remote(c: Connection | DockerRunner | Context, config: dict) -> None:
     runner = config.get("runner", "local")
 
     # Check for missing required config keys
-    missing = [key for key in required_keys if not config.get(key)]
+    values = {
+        "repository": config.get("repository"),
+        "deploy_path": config["deploy_path"],
+    }
+    missing = [key for key in required_keys if not values[key]]
 
     # If any required keys are missing, raise an error
     if missing:
@@ -198,7 +211,10 @@ def check_remote(c: Connection | DockerRunner | Context, config: dict) -> None:
         msg_raise = f"Invalid configuration for Docker site '{config['name']}'"
         raise DeployerException(msg_raise)
 
-def update_code(c: Connection | DockerRunner | Context, config: dict) -> None:
+def update_code(
+        c: Connection | DockerRunner | Context,
+        config: SiteConfig
+    ) -> None:
     """
     Clone the repository into a temporary directory.
 
@@ -209,15 +225,19 @@ def update_code(c: Connection | DockerRunner | Context, config: dict) -> None:
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
     """
     logger = get_logger(config['name'])
 
     # Use the specified branch or fall back to 'main'
     branch = config.get("branch", "main")
 
-    # Get repository URL and deployment path
-    repo = config["repository"]
+    # Get repository URL (check_remote already required it) and
+    # deployment path
+    repo = config.get("repository")
+    if not repo:
+        msg_raise = f"Invalid configuration for site '{config['name']}'."
+        raise DeployerException(msg_raise)
     deploy_path = config["deploy_path"]
 
     # Define the temporary clone directory
@@ -250,7 +270,7 @@ def update_code(c: Connection | DockerRunner | Context, config: dict) -> None:
 
 def shared_files(
         c: Connection | DockerRunner | Context,
-        config: dict
+        config: SiteConfig
     ) -> None:
     """
     Symlink shared files and folders from the shared path.
@@ -262,7 +282,7 @@ def shared_files(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
     """
     logger = get_logger(config['name'])
 
@@ -289,16 +309,28 @@ def shared_files(
         shared_file = os.path.join(shared_dir, file)
         release_file = os.path.join(release_dir, file)
 
-        # If a real file exists and is not a symlink, move it to shared
+        # A failed Result is falsy: compare to None, not by truth value
+        in_shared = c.run(f"test -e {shared_file}", warn=True)
+        shared_exists = in_shared is not None and in_shared.ok
+
+        # If the release has a real file (not a symlink) with that name,
+        # move it to shared only if shared has none: the shared file is
+        # the site's data (e.g. its env) and is never overwritten.
         result = c.run(f"test -f {release_file} && [ ! -L {release_file} ]",
                       warn=True)
-        if result and result.ok:
-            logger.warning(f"Moving existing file {file} to shared/")
-            c.run(f"mv {release_file} {shared_file}", warn=True)
+        if result is not None and result.ok:
+            if shared_exists:
+                logger.warning(
+                    f"The release has its own {file}: keeping shared/{file}"
+                    f" (the release's copy is replaced by the link)."
+                )
+            else:
+                logger.warning(f"Moving existing file {file} to shared/")
+                c.run(f"mv {release_file} {shared_file}", warn=True)
+                shared_exists = True
 
         # If the file doesn't exist in shared, create an empty one
-        result = c.run(f"test -f {shared_file}", warn=True)
-        if result and result.failed:
+        if not shared_exists:
             c.run(f"touch {shared_file}", warn=True)
 
         # Create or update the symlink in the release directory
@@ -310,19 +342,33 @@ def shared_files(
         shared_subdir = os.path.join(shared_dir, d)
         release_subdir = os.path.join(release_dir, d)
 
-        # If a real directory exists and is not a symlink, move it
+        # A failed Result is falsy: compare to None, not by truth value
+        in_shared = c.run(f"test -e {shared_subdir}", warn=True)
+        shared_exists = in_shared is not None and in_shared.ok
+
+        # If the release has a real directory (not a symlink) with that
+        # name, move it to shared only if shared has none: the shared
+        # directory is the site's data (e.g. uploads) and is never
+        # overwritten nor nested into.
         test_cmd = (
             f"test -d {release_subdir} && "
             f"[ ! -L {release_subdir} ]"
         )
         result = c.run(test_cmd, warn=True)
-        if result and result.ok:
-            logger.warning(f"Moving existing directory {d} to shared/")
-            c.run(f"mv {release_subdir} {shared_subdir}", warn=True)
+        if result is not None and result.ok:
+            if shared_exists:
+                logger.warning(
+                    f"The release has its own {d}/: keeping shared/{d}"
+                    f" (the release's copy is replaced by the link)."
+                )
+                c.run(f"rm -rf {release_subdir}", warn=True)
+            else:
+                logger.warning(f"Moving existing directory {d} to shared/")
+                c.run(f"mv {release_subdir} {shared_subdir}", warn=True)
+                shared_exists = True
 
         # If the shared directory doesn't exist, create it
-        result = c.run(f"test -d {shared_subdir}", warn=True)
-        if result and result.failed:
+        if not shared_exists:
             c.run(f"mkdir -p {shared_subdir}", warn=True)
 
         # Create or update the symlink in the release directory
@@ -357,7 +403,10 @@ def venv_sees_system_site_packages(
 
     return result is not None and result.ok
 
-def ensure_venv(c: Connection | DockerRunner | Context, config: dict) -> None:
+def ensure_venv(
+        c: Connection | DockerRunner | Context,
+        config: SiteConfig
+    ) -> None:
     """
     Create the virtual environment of the site if it is missing.
 
@@ -379,7 +428,7 @@ def ensure_venv(c: Connection | DockerRunner | Context, config: dict) -> None:
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
     """
     logger = get_logger(config['name'])
 
@@ -413,12 +462,13 @@ def ensure_venv(c: Connection | DockerRunner | Context, config: dict) -> None:
 
 def verify_imports(
         c: Connection | DockerRunner | Context,
-        config: dict
+        config: SiteConfig
     ) -> None:
     """
     Verify that the modules listed in `verify_imports` can be imported.
 
-    A dependency that does not come from `requirements.txt` — one
+    A dependency that does not come from `requirements.txt` (or the
+    dependency group of `pyproject.toml`) — one
     provided by the system and reached through `system_site_packages` —
     leaves no trace in the install: everything succeeds and the site
     only fails when a request needs the module, in production.
@@ -429,7 +479,7 @@ def verify_imports(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
 
     :raises DeployerException: If a module cannot be imported.
     """
@@ -445,7 +495,7 @@ def verify_imports(
 
     logger.info(f"Verifying imports: {', '.join(modules)}")
 
-    missing = []
+    missing: list[str] = []
     for module in modules:
         result = c.run(
             f"bash -c 'source {venv_dir}/bin/activate && "
@@ -461,7 +511,8 @@ def verify_imports(
     if missing:
         msg_raise = (
             f"Cannot import in the virtualenv: {', '.join(missing)}. "
-            f"Check 'requirements.txt' and, for the packages provided "
+            f"Check 'requirements.txt' (or the dependency group of "
+            f"'pyproject.toml') and, for the packages provided "
             f"by the system, 'system_site_packages'."
         )
         logger.error(msg_raise)
@@ -469,19 +520,32 @@ def verify_imports(
 
     logger.info("All the modules of 'verify_imports' are available.")
 
-def install_deps(c: Connection | DockerRunner | Context, config: dict) -> None:
+def install_deps(
+        c: Connection | DockerRunner | Context,
+        config: SiteConfig
+    ) -> None:
     """
     Install Python dependencies in a virtual environment.
 
     Creates the virtualenv if it does not exist and installs packages
-    from `requirements.txt` using pip. Afterwards it verifies the
-    modules of `verify_imports`, if the site declares any.
+    with pip, as the site's ``requirements`` says (``sites.yml``, or
+    ``fab2 deploy --requirements`` for one deploy):
+
+    - ``txt`` (the default): ``requirements.txt``, as always (skipped
+      with a warning if the site has none).
+    - The name of a dependency group of the site's ``pyproject.toml``
+      (PEP 735), such as ``app``: ``pip install --group app`` (pip 25.1
+      or later). pip reads the group itself, and the site is not
+      installed as a package.
+
+    Afterwards it verifies the modules of `verify_imports`, if the site
+    declares any.
 
     :param c: Fabric runner or connection object.
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
     """
     logger = get_logger(config['name'])
 
@@ -492,21 +556,35 @@ def install_deps(c: Connection | DockerRunner | Context, config: dict) -> None:
 
     ensure_venv(c, config)
 
-    # Check for requirements.txt before installing
-    result = c.run(f"test -f {requirements_file}", warn=True)
-    if result is None or result.failed:
-        logger.warning(
-            "No requirements.txt found, skipping dependency install."
+    requirements = config.get("requirements", REQUIREMENTS_TXT)
+    if requirements != REQUIREMENTS_TXT:
+        logger.info(
+            f"Installing Python dependencies from the "
+            f"'{requirements}' group of pyproject.toml..."
         )
-        return
+        _run_sh(
+            c,
+            'cd "$1" && "$2/bin/python" -m pip install --prefer-binary '
+            '--group "$3"',
+            deploy_path, venv_dir, requirements,
+            pty=True
+        )
+    else:
+        # Check for requirements.txt before installing
+        result = c.run(f"test -f {requirements_file}", warn=True)
+        if result is None or result.failed:
+            logger.warning(
+                "No requirements.txt found, skipping dependency install."
+            )
+            return
 
-    logger.info("Installing Python dependencies...")
-    c.run(
-        f"bash -c 'source {venv_dir}/bin/activate && "
-        f"cd {deploy_path} && "
-        f"pip install --prefer-binary -r requirements.txt'",
-        pty=True
-    )
+        logger.info("Installing Python dependencies...")
+        c.run(
+            f"bash -c 'source {venv_dir}/bin/activate && "
+            f"cd {deploy_path} && "
+            f"pip install --prefer-binary -r requirements.txt'",
+            pty=True
+        )
 
     verify_imports(c, config)
 
@@ -550,13 +628,16 @@ def install_deps(c: Connection | DockerRunner | Context, config: dict) -> None:
             )
     else:
         logger.info(
-            "apigateway_scraper not found in requirements, "
+            "apigateway_scraper is not installed, "
             "skipping Playwright browser installation."
         )
 
-def migrate(c: Connection | DockerRunner | Context, config: dict) -> None:
+def migrate(
+        c: Connection | DockerRunner | Context,
+        config: SiteConfig
+    ) -> None:
     """
-    Run Django migrations and optionally run `db_seed`.
+    Run Django migrations and then `db_seed`, if the site has it.
 
     Validates the migration plan before executing it to prevent errors
     from being deployed to production.
@@ -565,9 +646,10 @@ def migrate(c: Connection | DockerRunner | Context, config: dict) -> None:
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
 
-    :raises DeployerException: If validation or execution fails.
+    :raises DeployerException: If validation, the migration or db_seed
+        fails.
     """
     logger = get_logger(config['name'])
 
@@ -601,6 +683,7 @@ def migrate(c: Connection | DockerRunner | Context, config: dict) -> None:
     logger.info("Migration plan validated successfully.")
     logger.info("Running Django migrations...")
 
+    migration_error: UnexpectedExit | None = None
     try:
         # Execute real migration command
         c.run(
@@ -609,11 +692,28 @@ def migrate(c: Connection | DockerRunner | Context, config: dict) -> None:
             pty=True
         )
 
-    except DeployerException as e:
-        # Handle any exception during migration
+    except UnexpectedExit as e:
+        migration_error = e
+
+    # Handle a failed migration (the command exits with an error).
+    # Handled outside the except block to keep logger.error (no
+    # traceback in the log).
+    if migration_error is not None:
         logger.error("Migration execution failed.")
-        msg_raise = f"Migration error: {e!s}"
-        raise DeployerException(msg_raise) from e
+        msg_raise = f"Migration error: {migration_error!s}"
+        raise DeployerException(msg_raise) from migration_error
+
+    # db_seed is a command of the site, not of Django: run it only if
+    # the site has it (`manage.py help db_seed` fails otherwise)
+    has_db_seed = c.run(
+        f"bash -c 'source {deploy_path}/{venv_path}/bin/activate && "
+        f"cd {deploy_path} && python manage.py help db_seed'",
+        hide=True,
+        warn=True
+    )
+    if has_db_seed is None or has_db_seed.failed:
+        logger.warning("The site has no db_seed command, skipping it.")
+        return
 
     logger.info("Running Django db_seed...")
     # Execute db_seed command with visible output for debugging
@@ -624,8 +724,8 @@ def migrate(c: Connection | DockerRunner | Context, config: dict) -> None:
         warn=True
     )
 
-    # Check if db_seed failed
-    if result and result.failed:
+    # Check if db_seed failed (a failed Result is falsy: compare to None)
+    if result is not None and result.failed:
         logger.error("db_seed command failed.")
         output = getattr(result, "stdout", "").strip()
         if output:
@@ -635,7 +735,7 @@ def migrate(c: Connection | DockerRunner | Context, config: dict) -> None:
 
 def collect_static(
         c: Connection | DockerRunner | Context,
-        config: dict
+        config: SiteConfig
     ) -> None:
     """
     Run Django's `collectstatic` to gather static files.
@@ -646,7 +746,7 @@ def collect_static(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
     """
     logger = get_logger(config['name'])
 
@@ -669,8 +769,8 @@ def collect_static(
 
 def restart_services(
         c: Connection | DockerRunner | Context,
-        config: dict
-    ) -> None:
+        config: SiteConfig
+    ) -> bool:
     """
     Start or restart services for the project using Procfile configuration.
 
@@ -682,7 +782,11 @@ def restart_services(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
+
+    :return: False if the script failed, True otherwise (including when
+        the script doesn't exist and the restart is skipped).
+    :rtype: bool
     """
     logger = get_logger(config['name'])
 
@@ -736,10 +840,13 @@ def restart_services(
                     else 'Unknown error'
                 )
                 logger.error(f"Error details: {error_details}")
+                return False
+
+    return True
 
 def set_writable_dirs(
         c: Connection | DockerRunner | Context,
-        config: dict
+        config: SiteConfig
     ) -> None:
     """
     Set permissions on writable directories as defined in the config.
@@ -751,7 +858,7 @@ def set_writable_dirs(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
     """
     logger = get_logger(config['name'])
 
@@ -786,7 +893,7 @@ def set_writable_dirs(
 
 def create_backup(
         c: Connection | DockerRunner | Context,
-        config: dict
+        config: SiteConfig
     ) -> None:
     """
     Create a compressed `.tar.gz` backup before deployment.
@@ -797,7 +904,7 @@ def create_backup(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
     """
     logger = get_logger(config["name"])
 
@@ -854,59 +961,53 @@ def create_backup(
     # Ensure backup directory exists
     c.run(f"mkdir -p {backup_path}")
 
-    # Create compressed backup using tar
-    try:
-        # Get the current release name
-        result = c.run(
-            f"readlink {deploy_path}/current | xargs basename",
-            hide=True,
-            warn=True
-        )
-        release_name = result.stdout.strip() if result and result.ok else ""
+    # Create compressed backup using tar. A command that fails stops
+    # the deploy (deploy_site logs it): no deploy without its backup.
+    # Get the current release name
+    result = c.run(
+        f"readlink {deploy_path}/current | xargs basename",
+        hide=True,
+        warn=True
+    )
+    release_name = result.stdout.strip() if result and result.ok else ""
 
-        if not release_name:
-            logger.warning(
-                "Could not determine current release name. "
-                "Skipping backup."
-            )
-            return
-
-        # Backup only the current release
-        c.run(
-            f"tar -czf {backup_file} -C {deploy_path}/releases "
-            f"{release_name}"
+    if not release_name:
+        logger.warning(
+            "Could not determine current release name. "
+            "Skipping backup."
         )
-        logger.info(f"Backup created for release: {release_name}")
-    except DeployerException as e:
-        logger.warning(f"Backup creation failed: {e}")
         return
 
+    # Backup only the current release
+    c.run(
+        f"tar -czf {backup_file} -C {deploy_path}/releases "
+        f"{release_name}"
+    )
+    logger.info(f"Backup created for release: {release_name}")
+
     # Delete older backups if exceeding max_backups
-    try:
-        result = _run_sh(
-            c, 'ls -1t -- "$1"/"$2"_*.tar.gz', backup_path, site_name,
-            hide=True, warn=True
-        )
+    result = _run_sh(
+        c, 'ls -1t -- "$1"/"$2"_*.tar.gz', backup_path, site_name,
+        hide=True, warn=True
+    )
 
-        # Initialize files as an empty list by default
-        files: list[str] = []
+    # Initialize files as an empty list by default
+    files: list[str] = []
 
-        # Only assign to files if there are results
-        if result and result.stdout:
-            files = result.stdout.strip().splitlines()
+    # Only assign to files if there are results
+    if result and result.stdout:
+        files = result.stdout.strip().splitlines()
 
-        # Now we can safely verify len(files)
-        if len(files) > max_backups:
-            old_files = files[max_backups:]
-            for file in old_files:
-                c.run(f"rm -f {os.path.join(backup_path, file)}")
-                logger.info(f"Removed old backup: {file}")
-    except DeployerException as e:
-        logger.warning(f"Could not cleanup old backups: {e}")
+    # Now we can safely verify len(files)
+    if len(files) > max_backups:
+        old_files = files[max_backups:]
+        for file in old_files:
+            c.run(f"rm -f {os.path.join(backup_path, file)}")
+            logger.info(f"Removed old backup: {file}")
 
 def deploy_to_release_folder(
         c: Connection | DockerRunner | Context,
-        config: dict
+        config: SiteConfig
     ) -> str:
     """
     Move code from clone folder to timestamped `releases/` directory.
@@ -917,7 +1018,7 @@ def deploy_to_release_folder(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
 
     :return: Absolute path to the new release directory.
     :rtype: str
@@ -964,7 +1065,7 @@ def deploy_to_release_folder(
 
 def symlink_release_to_current(
     c: Connection | DockerRunner | Context,
-    config: dict
+    config: SiteConfig
 ) -> None:
     """
     Update the `current` symlink to point to the latest release.
@@ -973,10 +1074,14 @@ def symlink_release_to_current(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
     """
     logger = get_logger(config["name"])
-    original_path = config["original_path"]
+    # Set by deploy_site before the release is created
+    original_path = config.get("original_path")
+    if original_path is None:
+        msg_raise = "'original_path' is not set: deploy_site sets it."
+        raise DeployerException(msg_raise)
     deploy_path = config["deploy_path"]
 
     # Symlink that always points to the current release
@@ -990,7 +1095,7 @@ def symlink_release_to_current(
 
 def cleanup_old_releases(
     c: Connection | DockerRunner | Context,
-    config: dict,
+    config: SiteConfig,
     keep: int = 5
 ) -> None:
     """
@@ -1000,7 +1105,7 @@ def cleanup_old_releases(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
 
     :param keep: Number of recent releases to keep (default: 5).
     :type keep: int
@@ -1031,8 +1136,8 @@ def cleanup_old_releases(
 
 def rollback_to_previous_release(
     c: Connection | DockerRunner | Context,
-    config: dict
-) -> None:
+    config: SiteConfig
+) -> bool:
     """
     Revert the `current` symlink to the previous release.
 
@@ -1043,7 +1148,11 @@ def rollback_to_previous_release(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
+
+    :return: True if the site was rolled back, False if there was no
+        previous release to roll back to.
+    :rtype: bool
     """
     logger = get_logger(config['name'])
 
@@ -1067,7 +1176,7 @@ def rollback_to_previous_release(
 
     if not result or result.failed or not result.stdout.strip():
         logger.error("No releases found.")
-        return
+        return False
 
     all_releases = result.stdout.strip().splitlines()
 
@@ -1075,7 +1184,7 @@ def rollback_to_previous_release(
     all_releases_min = 2
     if len(all_releases) < all_releases_min:
         logger.error("No previous release found. Cannot rollback.")
-        return
+        return False
 
     # Roll back to the previous release
     failed_release = all_releases[0]
@@ -1087,9 +1196,50 @@ def rollback_to_previous_release(
     logger.info(f"Removing failed release: {failed_release}")
     c.run(f"rm -rf {failed_release}", warn=True)
 
+    return True
+
+def discard_failed_release(
+        c: Connection | DockerRunner | Context,
+        config: SiteConfig,
+        release_path: str
+    ) -> None:
+    """
+    Remove the release of a failed deploy.
+
+    Exactly the failed release is removed, also on the first deploy of a
+    site, when there is no previous release. If ``current`` already
+    points to it, the site goes back to the previous release first.
+
+    :param c: Fabric runner or connection object.
+    :type c: Union[Connection, DockerRunner, Context]
+
+    :param config: Site configuration dictionary.
+    :type config: SiteConfig
+
+    :param release_path: Path of the failed release.
+    :type release_path: str
+    """
+    logger = get_logger(config["name"])
+
+    base_path = config.get("original_path", config["deploy_path"])
+    current_symlink = os.path.join(base_path, "current")
+    result = c.run(f"readlink {current_symlink}", warn=True, hide=True)
+    current_target = (
+        result.stdout.strip() if result is not None and result.ok else ""
+    )
+
+    if current_target == release_path:
+        # The site already runs the failed release: go back to the
+        # previous one (this also removes the failed release)
+        rollback_to_previous_release(c, config)
+        return
+
+    logger.info(f"Removing failed release: {release_path}")
+    c.run(f"rm -rf {release_path}", warn=True)
+
 def acquire_lock(
         c: Connection | DockerRunner | Context,
-        config: dict
+        config: SiteConfig
     ) -> str:
     """
     Create a `.deploy.lock` file to prevent concurrent deployments.
@@ -1100,7 +1250,7 @@ def acquire_lock(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
 
     :raises DeployerException: If a lock is already present.
     :return: Unique session lock ID.
@@ -1172,7 +1322,7 @@ def acquire_lock(
 
 def release_lock(
     c: Connection | DockerRunner | Context,
-    config: dict,
+    config: SiteConfig,
     lock_id: str = "",
     force: bool = False
 ) -> None:
@@ -1185,7 +1335,7 @@ def release_lock(
     :type c: Union[Connection, DockerRunner, Context]
 
     :param config: Site configuration dictionary.
-    :type config: dict
+    :type config: SiteConfig
 
     :param lock_id: Lock ID from the current session (optional).
     :type lock_id: str

@@ -7,6 +7,7 @@ This script allows you to add a new site to the sites configuration file.
 """
 import sys
 from pathlib import Path
+from typing import cast
 
 import yaml
 
@@ -14,15 +15,17 @@ import yaml
 SITES_FILE = Path(__file__).resolve().parent / "sites.yml"
 
 
-def load_sites():
+def load_sites() -> dict[object, object]:
     """
     Load all site configurations from the YAML file.
 
-    If the configuration file does not exist, an empty dictionary
-    is returned. Otherwise, parses and returns the YAML contents.
+    If the configuration file does not exist or is empty, an empty
+    dictionary is returned. Otherwise, parses and returns the YAML
+    contents.
 
+    :raises TypeError: If the file is not a mapping of sites.
     :return: Dictionary mapping site domains to their configurations.
-    :rtype: dict
+    :rtype: dict[object, object]
     """
     # Return an empty dictionary if the file doesn't exist
     if not SITES_FILE.exists():
@@ -30,9 +33,16 @@ def load_sites():
 
     # Open and load the YAML file
     with open(SITES_FILE) as f:
-        return yaml.safe_load(f) or {}
+        data: object = yaml.safe_load(f)
 
-def save_sites(sites):
+    if not data:
+        return {}
+    if not isinstance(data, dict):
+        msg = f"{SITES_FILE} must be a mapping of sites."
+        raise TypeError(msg)
+    return cast('dict[object, object]', data)
+
+def save_sites(sites: dict[object, object]) -> None:
     """
     Save all site configurations to the YAML file.
 
@@ -40,7 +50,7 @@ def save_sites(sites):
     Preserves key order and disables flow-style formatting for readability.
 
     :param sites: Dictionary containing all site configurations.
-    :type sites: dict
+    :type sites: dict[object, object]
     """
     # Open the YAML file in write mode and dump contents
     with open(SITES_FILE, "w") as f:
@@ -51,7 +61,7 @@ def save_sites(sites):
             sort_keys=False
         )
 
-def add_site(domain, repo_url):
+def add_site(domain: str, repo_url: str) -> None:
     """
     Add a new site configuration entry to the YAML file.
 
@@ -89,18 +99,28 @@ def add_site(domain, repo_url):
     # Confirm success to user
     print(f"The configuration for {domain} has been added.")
 
-# Handle command-line execution
-if __name__ == "__main__":
+def main(argv: list[str]) -> int:
+    """
+    Run the command line: ``./siteadd.py DOMAIN REPOSITORY``.
+
+    :param argv: Command line arguments, without the program name.
+    :type argv: list[str]
+
+    :return: Exit code (0 on success, 1 on wrong usage).
+    :rtype: int
+    """
     # Ensure exactly two arguments are passed (domain and repo)
-    LIMIT_ARGS = 2
-    if len(sys.argv) != LIMIT_ARGS:
+    expected_args = 2
+    if len(argv) != expected_args:
         print("Usage: ./siteadd.py \"app.example.com\" "
               "\"git@github.com:example/www.example.com.git\"")
-        sys.exit(1)
+        return 1
 
-    # Parse arguments
-    domain = sys.argv[1]
-    repo_url = sys.argv[2]
-
-    # Call the site add function
+    # Parse arguments and call the site add function
+    domain, repo_url = argv
     add_site(domain, repo_url)
+    return 0
+
+# Handle command-line execution
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

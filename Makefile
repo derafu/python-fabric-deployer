@@ -1,4 +1,4 @@
-.PHONY: install-dev lint typecheck check clean
+.PHONY: install-dev lint typecheck test check clean
 
 # Python used to create the environment (3.14): `make PYTHON=python3.14`.
 PYTHON ?= python3
@@ -25,8 +25,11 @@ typecheck: $(VENV_READY)
 	$(VENV)/bin/mypy
 	$(VENV)/bin/pyright
 
-check: lint typecheck
+test: $(VENV_READY)
+	$(VENV)/bin/pytest
+
+check: lint typecheck test
 
 clean:
-	rm -rf dist build *.egg-info .ruff_cache .mypy_cache
+	rm -rf dist build *.egg-info .ruff_cache .mypy_cache .pytest_cache
 	find . -type d -name __pycache__ -not -path './$(VENV)/*' -exec rm -rf {} +
