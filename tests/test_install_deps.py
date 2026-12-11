@@ -38,6 +38,7 @@ class FakeSite:
         self.path = path
         self.python_pip_log = path / "python-pip.log"
         self.pip_log = path / "pip.log"
+        self.playwright_log = path / "playwright.log"
         bin_dir = path / "venv" / "bin"
         bin_dir.mkdir(parents=True)
         self._script(bin_dir / "python", (
@@ -51,6 +52,10 @@ class FakeSite:
         self._script(
             bin_dir / "pip",
             f"printf '%s\\n' \"$@\" > '{self.pip_log}'\n",
+        )
+        self._script(
+            bin_dir / "playwright",
+            f"echo \"$*\" >> '{self.playwright_log}'\n",
         )
         (bin_dir / "activate").write_text(
             f"PATH='{bin_dir}':\"$PATH\"\nexport PATH\n"
@@ -97,6 +102,17 @@ class FakeSite:
         if requirements is not None:
             config["requirements"] = requirements
         return config
+
+    def playwright_calls(self) -> list[str]:
+        """
+        Get the ``playwright`` commands that were run.
+
+        :return: Arguments of each call, in order.
+        :rtype: list[str]
+        """
+        if not self.playwright_log.exists():
+            return []
+        return self.playwright_log.read_text().splitlines()
 
     def pip_installs(self) -> dict[str, list[str]]:
         """
@@ -186,3 +202,21 @@ def test_site_without_requirements_txt_installs_nothing(
     install_deps(LocalRunner(), site.config())
 
     assert site.pip_installs() == {}
+
+
+def test_scraper_site_gets_chromium_without_system_packages(
+    site: FakeSite,
+) -> None:
+    """
+    A site with apigateway_scraper downloads Chromium, nothing else.
+
+    ``playwright install-deps`` installs system packages with sudo, which
+    the deploying user doesn't have: it would wait for a password and
+    hang the deploy. The Chromium libraries come with the image.
+    """
+    site.write("requirements.txt", "apigateway-scraper-python\n")
+    site.write("apigateway_scraper.py", "")
+
+    install_deps(LocalRunner(), site.config())
+
+    assert site.playwright_calls() == ["install chromium"]
