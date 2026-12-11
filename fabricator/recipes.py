@@ -609,23 +609,10 @@ def install_deps(
             f"playwright install chromium'",
             pty=True
         )
-
-        # install-deps uses Ubuntu package names. On Debian Trixie
-        # (python:3.14) it fails; Chromium libs belong in the image.
-        # Do not abort the deploy if this step cannot run.
-        logger.info("Installing Playwright system dependencies...")
-        deps = c.run(
-            f"bash -c 'source {venv_dir}/bin/activate && "
-            f"cd {deploy_path} && "
-            f"playwright install-deps chromium'",
-            pty=True,
-            warn=True,
-        )
-        if deps is None or deps.failed:
-            logger.warning(
-                "playwright install-deps failed; continuing. "
-                "Ensure Chromium libraries are installed in the image."
-            )
+        # `playwright install-deps` is not run: it installs system
+        # libraries with apt-get through sudo, which the deploying user
+        # doesn't have (it would wait for a password forever). The
+        # Chromium libraries come with the image instead.
     else:
         logger.info(
             "apigateway_scraper is not installed, "
