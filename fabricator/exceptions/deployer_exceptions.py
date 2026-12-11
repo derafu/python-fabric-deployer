@@ -4,7 +4,12 @@ class DeployerException(Exception):
 
     """Exception class for Fabricator Deployer."""
 
-    def __init__(self, message, code = None, params = None):
+    def __init__(
+            self,
+            message: str,
+            code: int | str | None = None,
+            params: object = None
+        ) -> None:
         """
         Initialize the DeployerException.
 
@@ -25,7 +30,7 @@ class DeployerException(Exception):
         self.params = params
         super().__init__(message)
 
-    def __str__(self):
+    def __str__(self) -> str:
         """
         Return a formatted string representation of the error.
 

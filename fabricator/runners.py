@@ -7,6 +7,7 @@ local, SSH, and Docker runners.
 
 """
 
+from contextlib import AbstractContextManager
 from typing import Protocol
 
 from fabric2 import Connection
@@ -22,14 +23,15 @@ class Runner(Protocol):
     All runners must implement `run`, `sudo`, and `cd` methods.
     """
 
-    def run(self, command: str, **kwargs) -> Result | None:
+    def run(self, command: str, **kwargs: object) -> Result | None:
         """Run a shell command."""
 
-    def sudo(self, command: str, **kwargs) -> Result | None:
+    def sudo(self, command: str, **kwargs: object) -> Result | None:
         """Run a command with elevated privileges."""
 
-    def cd(self, path: str):
+    def cd(self, path: str) -> AbstractContextManager[None]:
         """Change the current working directory."""
+        ...
 
 
 class LocalRunner(Context):
@@ -81,7 +83,7 @@ class DockerRunner:
             container_name: str,
             inner_runner: Context | Connection,
             user: str = "root"
-        ):
+        ) -> None:
         """
         Initialize a new DockerRunner instance.
 
@@ -100,13 +102,14 @@ class DockerRunner:
         # Store container name for Docker exec
         self.container_name = container_name
 
-        # Runner used to execute the actual command
-        self.inner_runner = inner_runner
+        # Runner used to execute the actual command (typed through the
+        # `Runner` protocol, which both Context and Connection follow)
+        self.inner_runner: Runner = inner_runner
 
         # Default user is root unless otherwise specified
         self.user = user
 
-    def run(self, command: str, **kwargs) -> Result | None:
+    def run(self, command: str, **kwargs: object) -> Result | None:
         """
         Execute a command inside the Docker container.
 
@@ -133,7 +136,7 @@ class DockerRunner:
         # Run the command via inner runner and return its result directly
         return self.inner_runner.run(full_cmd, **kwargs)
 
-    def sudo(self, command: str, **kwargs) -> Result | None:
+    def sudo(self, command: str, **kwargs: object) -> Result | None:
         """
         Run a command with ``sudo`` inside the Docker container.
 
@@ -151,7 +154,7 @@ class DockerRunner:
         """
         return self.run(f"sudo {command}", **kwargs)
 
-    def cd(self, path: str):
+    def cd(self, path: str) -> AbstractContextManager[None]:
         """
         Change directory within the Docker container context.
 

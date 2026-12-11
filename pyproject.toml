@@ -1,3 +1,64 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python_fabric_deployer"
+
+# Versions should comply with PEP440
+version = "1.0.0"
+
+description = "Multi-site Django deployment tool built on Fabric2 (local, SSH and Docker runners)."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Derafu"}]
+keywords = ["deploy", "fabric", "django"]
+
+# See https://pypi.org/classifiers/
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "Topic :: Software Development :: Build Tools",
+  "Programming Language :: Python :: 3",
+]
+
+# Run-time dependencies, installed with the package
+dependencies = [
+  "bcrypt==4.3.0",
+  "cffi==2.0.0",
+  "cryptography==46.0.3",
+  "decorator==5.2.1",
+  "Deprecated==1.2.18",
+  "fabric2==3.2.2",
+  "invoke==2.2.0",
+  "paramiko==3.5.1",
+  "pycparser==2.22",
+  "PyNaCl==1.5.0",
+  "pyyaml==6.0.3",
+  "wrapt==1.17.3",
+]
+
+[project.urls]
+Homepage = "https://github.com/derafu/python-fabric-deployer"
+
+[dependency-groups]
+
+# Development tools (lint, type checking and tests), not installed with the
+# package:
+# `pip install --group dev`
+dev = [
+  "mypy==2.4.0",
+  "pyright==1.1.414",
+  "pytest==9.2.0",
+  "ruff==0.16.3",
+  "types-PyYAML==6.0.12.20260408",
+]
+
+[tool.setuptools.packages.find]
+include = ["fabricator", "fabricator.*"]
+namespaces = false
+
 [tool.ruff]
 
 # Files to include in linting (Python source and stub files)
@@ -17,13 +78,13 @@ exclude = [
 line-length = 79
 
 # Target Python version (used for version-specific rules)
-target-version = "py313"
+target-version = "py314"
 
 # Respect `.gitignore` files (e.g., to skip __init__.py or ignored files)
 respect-gitignore = true
 
-# Automatically fix issues using `ruff check --fix`
-fix = true
+# Apply fixes only with `ruff check --fix` (avoid rewriting the tree on `ruff check .`)
+fix = false
 
 [tool.ruff.lint]
 
@@ -50,17 +111,87 @@ select = [
 
 # Rules to ignore (useful for relaxing or customizing enforcement)
 ignore = [
-  "D102",   # Allow missing docstrings in public methods
-  "D211",   # Allow no blank line before class docstrings
-  "D212",   # Allow docstring to start on the second line
-  "TRY400", # Allow `logger.error()` inside `except` blocks
-  "N818",   # Allow custom exception names without 'Error' suffix
-  "UP031",  # Allow use of `type(x) is T` instead of `isinstance()`
-  "TRY003", # Allow defining complex error messages outside exceptions
-  "ARG001", # Allow unused function arguments (e.g., for interface compliance)
+  # Docstring style: these rules are the opposite of D203 and D213, which
+  # the project follows (both enabled). Ruff cannot enforce both rules of a
+  # pair, so one of each pair must be disabled.
+  "D211",    # Opposite of D203 (blank line before class docstring)
+  "D212",    # Opposite of D213 (summary on the docstring's second line)
+  # Project patterns, not errors:
+  "N818",    # Exceptions keep their current names (`DeployerException`),
+             # not the 'Error' suffix
+  "TRY003",  # Messages are given when raising `DeployerException`, instead
+             # of one exception class per message
 ]
 
 [tool.ruff.lint.mccabe]
 
 # Maximum cyclomatic complexity allowed before a warning is raised
-max-complexity = 8
+max-complexity = 25
+
+[tool.ruff.lint.pylint]
+max-args = 20 # Maximum number of arguments for a function
+max-branches = 25 # Maximum number of branches for a function
+max-statements = 60 # Maximum number of statements for a function
+
+[tool.ruff.format]
+quote-style = "single"
+
+[tool.mypy]
+
+# Target Python version
+python_version = "3.14"
+
+# Files checked when running `mypy` without arguments
+files = ["fabricator", "fabfile.py", "siteadd.py", "tests"]
+
+# Own type stubs for third-party packages without types (pyright reads the
+# same folder by default)
+mypy_path = "typings"
+
+# Folders to exclude from type checking
+exclude = ["build/", "dist/", "venv/"]
+
+# Strict mode: every function with type annotations, no implicit Any and
+# no untyped calls (it includes check_untyped_defs)
+strict = true
+
+# Checks outside strict mode: variables that may be unassigned, iterables
+# (always truthy) used as conditions and use of deprecated functions
+enable_error_code = ["possibly-undefined", "truthy-iterable", "deprecated"]
+
+# The type of a variable created empty (None, [], {}) is inferred only in
+# the scope where it is created, not from other functions
+local_partial_types = true
+
+[tool.pytest.ini_options]
+
+# Tests folder, and the repository root importable (fabfile.py, siteadd.py)
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.pyright]
+
+# Folders to exclude from type checking
+exclude = [
+  "**/node_modules",
+  "**/__pycache__",
+  "build",
+  "dist",
+  ".git",
+  "venv",
+  ".venv",
+]
+
+# Target Python version
+pythonVersion = "3.14"
+
+# Type checking mode: strict (no unknown types, unnecessary checks are
+# errors)
+typeCheckingMode = "strict"
+
+# Code that can never run (outside strict mode)
+reportUnreachable = "error"
+
+# Virtual environment with the dependencies: ./venv
+venvPath = "."
+venv = "venv"

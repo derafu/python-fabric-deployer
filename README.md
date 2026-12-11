@@ -31,7 +31,7 @@ Derafu Deployer is a lightweight deployment system for managing multiple Django 
 
 ## Requirements
 
-- Python 3.13+
+- Python 3.14+
 - Fabric2 3.2
 - SSH access to your servers.
 - Docker (if using Docker runner)
@@ -42,7 +42,15 @@ Derafu Deployer is a lightweight deployment system for managing multiple Django 
 ## Installation
 
 ```bash
-pip install -r requirements.txt
+pip install .
+```
+
+For development (creates `venv/` with the lint and type checking tools):
+
+```bash
+make install-dev
+make test    # pytest
+make check   # ruff + mypy (strict) + pyright (strict) + pytest
 ```
 
 **Note:** The tool is designed to be used standalone, not inside other project.
@@ -56,13 +64,16 @@ pip install -r requirements.txt
 ├── LICENSE                       # License file
 ├── README.md                     # Project documentation
 ├── fabfile.py                    # Entry point for Fabric tasks (e.g., deploy, rollback)
-├── pyproject.toml                # Optional project metadata and build configuration
-├── requirements.txt              # Python dependencies (e.g., fabric2, invoke)
+├── Makefile                      # Development tasks (install-dev, lint, typecheck, check)
+├── pyproject.toml                # Project metadata, dependencies and tool configuration
 ├── siteadd.py                    # Script to add new site entries to `sites.yml`
 ├── sites-dist.yml                # Example configuration file (template)
 ├── sites.yml                     # Main configuration file with all project deployments
+├── typings/                      # Type stubs for dependencies without types (fabric2)
+├── tests/                        # Tests (pytest), run with `make test`
 ├── fabricator/                   # Core deployment logic and utilities
 │   ├── __init__.py               # Marks fabricator as a Python package
+│   ├── config.py                 # Typed site configuration (checks each site of sites.yml)
 │   ├── deploy.py                 # Main orchestrator for deploying sites
 │   ├── logger.py                 # Logging utilities (console output + formatting)
 │   ├── recipes.py                # Reusable deployment steps (migrate, restart, etc.)
@@ -126,15 +137,19 @@ For simple configurations you can use:
 | `venv`           | No       | `.venv`         | Virtualenv directory name                                  |
 | `runner`         | No       | `local`         | Can be `local`, `docker`, or `ssh`                         |
 | `docker_container` | Cond. | —               | Required if runner is `docker`                             |
-| `docker_user`    | No       | —               | User to run Docker commands as                             |
+| `docker_user`    | No       | `admin`         | User to run Docker commands as (avoid `root`: it leaves root-owned files that later deploys can't touch) |
+| `sites_root`     | No       | `/var/www/sites` | `deploy_path` and `backup_path` must be inside it (symlinks resolved on the target), or the deploy is aborted |
 | `backup_path`    | Yes      | —               | Where to store backups (must be defined)                   |
 | `max_backups`    | No       | `5`             | How many backups to keep                                   |
 | `shared_files`   | No       | `[]`            | List of files to symlink after each deploy                 |
 | `shared_dirs`    | No       | `[]`            | List of directories to symlink after each deploy           |
 | `writable_dirs`  | No       | `[]`            | Directories to make writable (chmod 775, etc.)             |
+| `writable_chmod_mode` | No  | `775`           | Mode applied to `writable_dirs`                            |
+| `writable_recursive` | No   | `false`         | Apply the mode recursively                                 |
 | `python_bin`     | No       | `python3`       | Interpreter used to create the virtualenv                   |
 | `system_site_packages` | No | `false`      | Create the virtualenv with `--system-site-packages`         |
 | `verify_imports` | No       | `[]`            | Modules that must import after installing dependencies      |
+| `requirements`   | No       | `txt`           | How to install dependencies: `txt` (`requirements.txt`) or a dependency group of `pyproject.toml`, such as `app` (`pip install --group app`, pip 25.1+) |
 
 ### System packages (embedded PHP / phpy)
 
@@ -184,6 +199,14 @@ Default runner is `local`, so this will deploy locally:
 
 ```bash
 fab2 deploy --site=app.example.com
+```
+
+`--requirements` changes, for that deploy only, how dependencies are
+installed (it overrides `requirements` in `sites.yml`):
+
+```bash
+fab2 deploy --site=app.example.com --requirements=app   # pyproject.toml group "app"
+fab2 deploy --site=app.example.com --requirements=txt   # requirements.txt
 ```
 
 ---
@@ -256,7 +279,9 @@ fab2 deploy-all --runner=local
 
 #### Automatic Rollback on Failure
 
-If a deployment fails during a critical step (like migrations), the system will **automatically rollback** to the previous release. This prevents broken sites from going live.
+If a deployment fails during a step (a command that exits with an error, like `git clone`, `pip install`, migrations or `collectstatic`, or a check of the deployer), the system will **automatically rollback** to the previous release. This prevents broken sites from going live.
+
+A task that fails ends with exit code 1, so callers like Ansible see the failure: a failed deploy, a site missing from `sites.yml` or with an invalid configuration, a rollback without a previous release, or a failed restart. The `*-all` tasks go through every site first and then exit with code 1, listing the sites that failed.
 
 #### Manual Rollback
 
@@ -301,22 +326,26 @@ fab2 unlock-all
 
 ## Deployment Process
 
+The deployer never uses `sudo`: every command runs as the deploying user,
+who must own `deploy_path` (or be able to create it inside `sites_root`).
+The option `writable_use_sudo` was removed and is ignored if present.
+
 For each site, the deployment process performs the following steps:
 
-1. **Acquire Lock**: Prevents concurrent deployments by creating a `.deploy.lock` file. If the site is already locked, the deploy is aborted.
-2. **Check Remote**: Verifies SSH connection and deployment path.
+1. **Check Config and Paths**: Validates the required keys and that `deploy_path` and `backup_path` are inside `sites_root`.
+2. **Acquire Lock**: Prevents concurrent deployments by atomically creating a `.deploy.lock` file. If the site is already locked, the deploy is aborted.
 3. **Create Backup**: Compresses current state before deploying.
 4. **Update Code**: Clones Git repository into a temporary folder.
 5. **Versioned Release Folder**: Moves code into `releases/YYYYMMDD_HHMMSS_mmm/` and updates the `current` symlink.
 6. **Cleanup Old Releases**: Keeps only the latest `N` releases (configurable).
-7. **Shared Files/Dirs**: Links shared files and directories (e.g., `.env`, `media/`).
+7. **Shared Files/Dirs**: Links shared files and directories (e.g., `.env`, `media/`) from `shared/`, creating them if missing. A file or folder of the repository with the same name moves to `shared/` only if `shared/` has none: the shared copy (the site's data) is never overwritten.
 8. **Writable Dirs**: Applies proper permissions to specified folders.
-9. **Install Deps**: Installs Python dependencies in a virtualenv.
+9. **Install Deps**: Installs Python dependencies in a virtualenv, as the site's `requirements` says (or `--requirements` for one deploy): `txt`, the default, installs `requirements.txt` (skipped with a warning if the site has none); the name of a dependency group of `pyproject.toml`, such as `app`, installs it with `pip install --group app` (pip 25.1+), without installing the site as a package.
 10. **Validate Migrations**: Runs `python manage.py migrate --plan` to ensure migrations won't fail.
-11. **Migrate**: Applies Django database migrations.
+11. **Migrate**: Applies Django database migrations, then runs `manage.py db_seed` if the site has that command (a failing `db_seed` fails the deploy; a site without it skips it with a warning).
 12. **Collect Static**: Gathers static assets with `collectstatic`.
 13. **Restart Services**: Reloads services like Gunicorn via socket or process restart.
-14. **Rollback on Failure**: If a critical step fails, the system rolls back to the previous working release.
+14. **Rollback on Failure**: If a step fails, the system rolls back to the previous working release and `fab2` exits with code 1.
 15. **Release Lock**: Always removes the `.deploy.lock` file at the end of the process.
 16. **Logging**: Logs are streamed to console.
 

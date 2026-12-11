@@ -8,3 +8,9 @@ venv/
 env
 .vscode/
 CLAUDE.md
+*.egg-info/
+build/
+dist/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/

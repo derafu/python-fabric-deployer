@@ -177,8 +177,7 @@ app.writeable.cl:
     - media
     - logs
   writable_chmod_mode: 775           # Optional, default is 775
-  writable_recursive: true           # Optional, default is true
-  writable_use_sudo: false           # Optional, default is false
+  writable_recursive: true           # Optional, default is false
 
 # ============================================
 # SECTION: Automatic Backup Support
@@ -241,3 +240,16 @@ app.examplesystemsite.cl:
   verify_imports:                        # Optional: modules that must be importable after installing
     - phpy
     - derafu_backbone_bridge
+
+# Case 19: Dependencies in a dependency group of pyproject.toml
+# Description: The site has no requirements.txt: its run-time dependencies are in the "app"
+#              dependency group of pyproject.toml (PEP 735), installed with
+#              `pip install --group app` (pip 25.1 or later). The site is not installed as a
+#              package. `fab2 deploy --requirements=...` overrides it for one deploy.
+# Command: fab2 deploy --site=app.examplegroup.cl
+# Status: Yes
+app.examplegroup.cl:
+  repository: git@github.com:example/example.git
+  deploy_path: /var/www/sites/app.examplegroup.cl
+  branch: main
+  requirements: app                      # Optional: "txt" (requirements.txt, default) or a dependency group
